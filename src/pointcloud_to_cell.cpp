@@ -137,53 +137,83 @@ void add_to_vectors(Eigen::Vector3d curr_point, Eigen::Vector3d norm, double neg
 
 void odom_estimation(){
     std::cout<<"odom_estimation"<<std::endl;
+
+    // 初始化姿态索引
     int pose_i = 0;
+
+    // 创建点云指针用于存储原始和处理后的扫描数据
     pcl::PointCloud<PointType>::Ptr scan_raw(new pcl::PointCloud<PointType>());
     pcl::PointCloud<PointType>::Ptr scan(new pcl::PointCloud<PointType>());
     pcl::PointCloud<PointType>::Ptr scan_base(new pcl::PointCloud<PointType>());
+
+    // 用于记录生成的CELL单元数量
     int cell_num = 0;
     while(ros::ok()){
+        // 检查点云缓冲区是否有数据
         if(!LiDARscanBuf.empty()){
+            // 获取当前点云的时间戳
             double timestamp = LiDARscanBuf.front()->header.stamp.toSec();
+
+            // 等待，直到有姿态数据可用且时间戳匹配
             while(pose_time_list.empty() || timestamp > pose_time_list[pose_time_list.size()-1]){
                 std::chrono::milliseconds dura(500);
                 std::this_thread::sleep_for(dura); 
             }
+
+            // 查找与当前点云时间戳匹配的姿态数据
             while(timestamp != pose_time_list[pose_i] && pose_i < (int)pose_time_list.size())
                 pose_i++;
+
+            // 加锁保护姿态数据
             mtx_path.lock();
             std::cout<<"pose_i:"<<pose_i<<"pose_time_list.size():"<<pose_time_list.size()<<std::endl;
+
+            // 检查时间戳是否匹配，不匹配则发出警告
             if(timestamp != pose_time_list[pose_i])
                 ROS_WARN("localmap time not match with pose time");
 
+            // 丢弃所有比当前时间戳早的点云
             while(!LiDARscanBuf.empty() && LiDARscanBuf.front()->header.stamp.toSec() < timestamp)
                 LiDARscanBuf.pop();
+
+            // 将ROS点云消息转换为PCL点云
             pcl::PointCloud<PointType>::Ptr scan_raw(new pcl::PointCloud<PointType>());
             pcl::fromROSMsg(*LiDARscanBuf.front(), *scan_raw);
             LiDARscanBuf.pop();
             mtx_path.unlock();
 
+            // 处理点云数据，筛选有效点
             pcl::PointCloud<PointType>::Ptr scan(new pcl::PointCloud<PointType>());
             for(int i = 0; i < (int)scan_raw->points.size(); i++){
+                // 对Z坐标进行高度调整
                 scan_raw->points[i].z -= ball_height; //handle z
+
+                // 筛选有限且距离大于最小阈值的点
                 if(pcl::isFinite(scan_raw->points[i]) && (scan_raw->points[i].x*scan_raw->points[i].x + scan_raw->points[i].y*scan_raw->points[i].y + scan_raw->points[i].z*scan_raw->points[i].z > min_dis*min_dis)){
+                    // 修正点云数据（可能是对KITTI数据集的特殊处理）
                     PointType pi = CorrectKITTIScan_kiss(scan_raw->points[i]);
                     pi.z = pi.z - ball_height;  //handle z
                     scan->points.push_back(pi);
                     scan_raw->points[i] = pi;
                 }
             }
+
+            // 获取当前姿态
             Eigen::Isometry3d pose = pose_list[pose_i];
 
 
 
             TicToc t_start;
+            // 如果是第一帧，初始化局部地图
             if(total_frame == 0){
                 Eigen::Isometry3d base_pose = pose;
                 // base_pose.translation().z() = ball_height;
+                // 创建CELL局部地图，使用变换后的点云、索引树、基准姿态和时间戳
                 CELL_local_map = std::make_shared<CELL>(TransformCloud(scan, base_pose), index_tree, base_pose, timestamp);
+                // 计算特征点
                 CELL_local_map->calculate_feature_for(downsample_rate, false);
 
+                // 将特征点添加到全局地图
                 *ball_global_map += * CELL_local_map->get_feature_ball_global();
 
 
@@ -197,33 +227,42 @@ void odom_estimation(){
             // CELL_local_map->draw_pointcloud_mineigenvalue(pubpointcloud_mineigenvalue, timestamp, "map");
             // CELL_local_map->draw_feature_plane(pubfeature_plane, timestamp, "map");
 
-
+            // 清除注册标志并评估退化程度
             CELL_local_map->clean_regist_flag();
             CELL_local_map->evaluate_degeneracy();
 
             
-
+            // 判断是否需要创建新的基准地图
+            // 条件：当前位置与基准位置相距超过base_gap且不是第一帧
             if((CELL_local_map->get_base_pose().translation() - pose.translation()).norm() > base_gap && total_frame > 0){
                 // CELL_local_map->draw_pointcloud_indice(pubpointcloud_indice, timestamp, "map");
 
+                // 计算法线和特征
                 CELL_local_map->calculate_normal_and_feature3(plane_thres, area_point_thres, ransac_thres, false);
                 // CELL_local_map->draw_pointcloud_normal(pubpointcloud_normal, timestamp, "map");
 
                 // CELL_frame->draw_feature_plane(pubfeature_plane, timestamp, "map");
 
+                // 发布ROS特征点
                 CELL_local_map->pub_ros_feature(pubros_feature, "map", cellmap_path, cell_num);
                 cell_num++;
+
+                // 更新全局地图
                 *ball_global_map += * CELL_local_map->get_feature_ball_global();
                 // ROS_WARN("+++++++++++++++ new base++++++++++++++");
 
+                // 创建新的局部地图
                 CELL_local_map = std::make_shared<CELL>(scan_raw, index_tree, pose, timestamp);
                 CELL_local_map->calculate_feature_for(downsample_rate, false);
 
             }
-            else{ // update
-
+            else{ // update // 更新现有地图
+                // 将当前帧点云转换到局部地图坐标系
                 tfscan_base = TransformCloud(scan, CELL_local_map->get_base_pose().inverse() * pose);
+
+                // 创建当前帧的CELL对象
                 std::shared_ptr<CELL> CELL_frame = std::make_shared<CELL>(tfscan_base, index_tree, pose, timestamp);
+                // 计算特征点
                 CELL_frame->calculate_feature_for(downsample_rate, false);
 
 
@@ -234,12 +273,17 @@ void odom_estimation(){
                 // CELL_frame->draw_pointcloud_mineigenvalue(pubpointcloud_mineigenvalue, timestamp, "map");
                 // CELL_frame->draw_feature_plane(pubfeature_plane, timestamp, "map");
 
+                // 更新局部地图，返回被遮挡的点数量
                 int occluded_num = CELL_local_map->update(CELL_frame, plane_thres);
                 // CELL_local_map->evaluate_degeneracy();
 
+                // 可视化局部地图中的球形特征点
                 CELL_local_map->draw_ball(pubball_scan, timestamp, "map");
 
+                // 输出有效特征点数量
                 std::cout<<"valid_num: "<<CELL_local_map->get_valid_feature_num()<<std::endl;
+
+                // 如果遮挡点数量超过阈值，创建新的基准地图
                 if(occluded_num > CELL_local_map->get_valid_feature_num() * occlusion_thres ){
                     ROS_WARN("+++++++++++++++ new base for occlusion +++++++++++++++");
                     CELL_local_map->pub_ros_feature(pubros_feature, "map", cellmap_path, cell_num);
@@ -250,10 +294,13 @@ void odom_estimation(){
                 }
             }
 
+            // 从当前姿态中提取四元数和平移向量
             Eigen::Quaterniond q_current(pose.rotation());
 	        Eigen::Vector3d t_current = pose.translation();
             
+            // 输出处理时间
             std::cout<<"time:"<<t_start.toc()<<"ms"<<std::endl;
+            // 输出当前帧信息
             std::cout<<"frame "<<total_frame<<" "<<"t:"<<pose.translation().transpose()
                                                 <<" "<<"q:"<<q_current.x()<<" "<<q_current.y()<<" "<<q_current.z()<<" "<<q_current.w()<<std::endl<<std::endl;
             
@@ -262,9 +309,11 @@ void odom_estimation(){
             //        <<rm(1,0)<<" "<<rm(1,1)<<" "<<rm(1,2)<<" "<<rm(1,3)<<" "
             //        <<rm(2,0)<<" "<<rm(2,1)<<" "<<rm(2,2)<<" "<<rm(2,3)<<std::endl;
 
+            // 保存位姿信息到文件
             outfile<< std::fixed << std::setprecision(6) 
                    <<timestamp<<" "<<t_current.x()<<" "<<t_current.y()<<" "<<t_current.z()<<" "<<q_current.x()<<" "<<q_current.y()<<" "<<q_current.z()<<" "<<q_current.w()<<std::endl;
             //pub odometry
+            // 发布ROS里程计消息
             nav_msgs::Odometry laserOdometry;
             laserOdometry.header.frame_id = "map";
             laserOdometry.child_frame_id = "base_link";
@@ -279,6 +328,7 @@ void odom_estimation(){
             pubLaserOdometry.publish(laserOdometry);
 
             // pub global ball map
+            // 发布全局球形地图
             sensor_msgs::PointCloud2 cloudtempmsg;
             pcl::toROSMsg(*ball_global_map, cloudtempmsg);
             cloudtempmsg.header.stamp =  ros::Time().fromSec(timestamp);
@@ -286,12 +336,14 @@ void odom_estimation(){
             pubball_global_map.publish(cloudtempmsg);
 
             // pub pointcloud map
+            // 发布点云地图
             pcl::PointCloud<PointType>::Ptr tfscan = TransformCloud(scan_raw, pose);
             pcl::toROSMsg(*tfscan, cloudtempmsg); // tfscan_base, tfscan
             cloudtempmsg.header.stamp =  ros::Time().fromSec(timestamp);
             cloudtempmsg.header.frame_id = "map";
             pubtfscan.publish(cloudtempmsg);
 
+            // 帧计数器递增
             total_frame += 1;
 
         }

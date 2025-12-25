@@ -215,88 +215,141 @@ void pulish_loop_line(Eigen::Isometry3d start, Eigen::Isometry3d end, ros::Publi
     pub.publish(line_strip); 
 }
 
+// 计算两个CELL地图之间的变换关系
 Eigen::Isometry3d tfbetweenCELL(std::shared_ptr<CELL> CELL_last_map, std::shared_ptr<CELL> CELL_current_map){
     ////////////////////////////////////////////////////////////////////////////
 
+    // 计算从上一个地图到当前地图的初始变换：forward_pose = 上一个地图位姿的逆 * 当前地图位姿
     Eigen::Isometry3d forward_pose =  CELL_last_map->get_base_pose().inverse() * CELL_current_map->get_base_pose();
+    // 从变换矩阵中提取旋转部分（四元数）
     Eigen::Quaterniond q_forward(forward_pose.rotation());
+    // 从变换矩阵中提取平移部分
     Eigen::Vector3d t_forward = forward_pose.translation();
+
+    // 创建参数数组：[q.x, q.y, q.z, q.w, t.x, t.y, t.z]，用于优化
     double parameters[7] = {q_forward.x(), q_forward.y(), q_forward.z(), q_forward.w(), t_forward.x(), t_forward.y(), t_forward.z()};
+    
+    // 将参数数组映射到四元数对象，用于后续优化
     Eigen::Map<Eigen::Quaterniond> q_predict = Eigen::Map<Eigen::Quaterniond>(parameters);
+    // 将参数数组映射到向量对象（平移部分），用于后续优化
     Eigen::Map<Eigen::Vector3d> t_predict = Eigen::Map<Eigen::Vector3d>(parameters+4);
 
+    // 创建Ceres优化器使用的鲁棒核函数，Huber损失函数可以降低离群点的影响，参数0.1是阈值
     ceres::LossFunction *loss_function = new ceres::HuberLoss(0.1);
+
+    // 创建Ceres问题选项对象
     ceres::Problem::Options problem_options;
+
+    // 创建Ceres问题对象
     ceres::Problem problem(problem_options);
 
+    // 添加7维参数块（四元数+平移向量），并使用特殊的SE(3)参数化方式
+    // PoseSE3Parameterization是自定义的参数化类，确保四元数部分保持单位长度
     problem.AddParameterBlock(parameters, 7, new PoseSE3Parameterization());
+
+    // 迭代优化，param_iter是预定义的迭代次数
     for (int iter = 0; iter < param_iter; iter++){
+        // 有效匹配点数量计数器
         int valid_num = 0;
 
         TicToc t_add;
 
+        // 声明变量：优化后的点云和基础点云
         pcl::PointCloud<PointType>::Ptr scan_opti;
+        // 获取当前地图的点云作为基础点云
         pcl::PointCloud<PointType>::Ptr scan_base = CELL_current_map->get_cloud();
 
     
         // if(iter != 0)
+        // 将基础点云使用当前优化参数进行变换，得到优化点云
         scan_opti = TransformCloud(scan_base, q_predict, t_predict);
         // else
         // scan_opti = scan_base;
 
+        // 使用优化后的点云创建临时CELL对象，身份变换表示使用局部坐标系
         CELL CELL_opti_current(scan_opti, index_tree, Eigen::Isometry3d::Identity());
+
+        // 计算特征，downsample_rate是降采样率，false表示不进行额外的变换
         CELL_opti_current.calculate_feature_for(downsample_rate, false);
+
+        // 输出特征计算时间
         std::cout<<"feature time: "<<t_add.toc()<<"ms"<<std::endl;
+        // 输出上一个地图中有效特征点的数量
         std::cout<<"CELL_last_map->get_valid_feature_num()"<<CELL_last_map->get_valid_feature_num()<<std::endl;
+        // 输出上一个地图中有效法线的数量
         std::cout<<"CELL_last_map->get_valid_normal_num()"<<CELL_last_map->get_valid_normal_num()<<std::endl;
 
-
+        // 使用OpenMP并行处理每个点，设置16个线程
         #pragma omp parallel for num_threads(16) 
         for (int i = 0; i < (int)scan_opti->points.size(); i++){
-            ////// downsample
+            // 降采样：只处理能被降采样率整除的点索引
             if(i % downsample_rate!= 0)
                 continue;
             //////
 
+            // 获取当前点对应的特征索引
             int feature_id = CELL_opti_current.get_point_index(i);
+            // 检查上一个地图中该特征点是否有有效特征值
             if((CELL_last_map->get_ballpoint_feature(feature_id) != 0)   )  
             //    (std::abs(CELL_local_map->get_ballpoint_feature(feature_id) - CELL_opti.get_ballpoint_feature(feature_id)) < high_threshs[iter < high_threshs.size() - 1? iter : high_threshs.size() - 1])
                {
+                // 获取特征点的法线
                 Eigen::Vector3d norm = CELL_last_map->get_ballpoint_normal(feature_id);
+                // 如果法线向量和为0（无效法线），则跳过
                 if(norm.sum() == 0)
                     continue;
                 
                 // double negative_OA_dot_norm = 1 / norm.norm();
+                 // 计算点到平面的距离常数项：-d，其中平面方程为ax+by+cz+d=0
+                // 通过特征值（到平面的距离）和法线与特征点方向的点积计算
                 double negative_OA_dot_norm = - CELL_last_map->get_ballpoint_feature(feature_id) *
                                                 (index_tree->getInputCloud()->points[feature_id].x * norm.x() + 
                                                  index_tree->getInputCloud()->points[feature_id].y * norm.y() + 
                                                  index_tree->getInputCloud()->points[feature_id].z * norm.z());
 
-         
+                // 将当前优化后的点转换为Eigen向量格式
                 Eigen::Vector3d point_eigen(scan_opti->points[i].x, scan_opti->points[i].y, scan_opti->points[i].z);
+
+                // 计算点到平面的距离，如果距离大于阈值，则认为不是好的匹配，跳过
+                // inlier_thres是内点阈值，随着迭代次数增加而降低（逐渐接受更精确的匹配）
                 if (abs(norm.dot(point_eigen) + negative_OA_dot_norm) >  inlier_thres / (iter + 1))
                     continue;
+
+                // 设置上一个地图中该特征点的注册标志，表示已参与匹配
                 CELL_last_map->set_regist_flag(feature_id);
+
+                // 将基础点云中的点转换为Eigen向量格式
                 Eigen::Vector3d curr_point(scan_base->points[i].x, scan_base->points[i].y, scan_base->points[i].z);
+
+                // 计算权重：法线与变换后法线的点积的绝对值，表示法线方向的一致性
                 double weight = abs(norm.dot(q_predict * CELL_current_map->get_ballpoint_normal(CELL_current_map->get_point_index(i))));
                 // std::cout<<"forward i:"<<i<<" index:"<< CELL_current_map->get_point_index(i)<<" weight: "<<weight
                 //         <<" normal:"<<CELL_current_map->get_ballpoint_normal(CELL_current_map->get_point_index(i))[0]<<std::endl;
                 // if(weight < 0.95 )
                 //     continue;
+
+                // 添加当前点、法线、距离常数项和权重到全局向量，用于后续构建优化问题
                 add_to_vectors(curr_point, norm, negative_OA_dot_norm, weight);
             }
         }
 
+        // 累加有效匹配点数量
         valid_num += curr_point_list.size();
+
+        // 为每个匹配点创建前向（从last到current）代价函数并添加到优化问题中
         for (int i = 0; i < (int)curr_point_list.size(); i++){
+            // SurfForwardCostFunction是自定义的代价函数，表示点到平面的距离误差
             ceres::CostFunction *cost_function = new SurfForwardCostFunction(curr_point_list[i], norm_list[i], negative_OA_dot_norm_list[i], weight_list[i]);    
             problem.AddResidualBlock(cost_function, loss_function, parameters);
         }
+
+        // 如果有效匹配点太少（小于200），警告并返回单位变换（表示匹配失败）
         if(curr_point_list.size()<200){
             ROS_WARN("not enough correct points %d", (int)curr_point_list.size());
             return Eigen::Isometry3d::Identity();
         }
 
+        // 清空全局向量，准备下一轮迭代或反向匹配
         curr_point_list.clear();
         norm_list.clear();
         negative_OA_dot_norm_list.clear();
@@ -304,20 +357,33 @@ Eigen::Isometry3d tfbetweenCELL(std::shared_ptr<CELL> CELL_last_map, std::shared
         // forward
         ////////////////////////////////////////////////////////////////////////////
         // back
+
+        // 计算从当前地图到上一个地图的初始变换：反向变换
         Eigen::Isometry3d back_pose =  CELL_current_map->get_base_pose().inverse() * CELL_last_map->get_base_pose();
+
+        // 提取反向变换的旋转部分
         Eigen::Quaterniond q_back(back_pose.rotation());
+
+        // 提取反向变换的平移部分
         Eigen::Vector3d t_back = back_pose.translation();
 
         ///////follow todo
 
+        // 获取上一个地图的点云作为基础点云
         scan_base = CELL_last_map->get_cloud();
+        // 使用反向变换将基础点云变换到当前坐标系
         scan_opti = TransformCloud(scan_base, q_back, t_back);
         // else
         // scan_opti = scan_base;
 
+        // 使用变换后的点云创建临时CELL对象
         CELL CELL_opti_last(scan_opti, index_tree, Eigen::Isometry3d::Identity());
+        // 计算特征
         CELL_opti_last.calculate_feature_for(downsample_rate, false);
+        // 输出特征计算时间
         std::cout<<"feature time: "<<t_add.toc()<<"ms"<<std::endl;
+
+        // 使用OpenMP并行处理每个点
         #pragma omp parallel for num_threads(16) 
         for (int i = 0; i < (int)scan_opti->points.size(); i++){
             ////// downsample
@@ -325,25 +391,36 @@ Eigen::Isometry3d tfbetweenCELL(std::shared_ptr<CELL> CELL_last_map, std::shared
                 continue;
             //////
 
+            // 获取特征索引
             int feature_id = CELL_opti_last.get_point_index(i);
+            // 检查当前地图中该特征点是否有有效特征值
             if((CELL_current_map->get_ballpoint_feature(feature_id) != 0)  )  
             //    (std::abs(CELL_local_map->get_ballpoint_feature(feature_id) - CELL_opti.get_ballpoint_feature(feature_id)) < high_threshs[iter < high_threshs.size() - 1? iter : high_threshs.size() - 1])
                {
+                // 获取特征点的法线
                 Eigen::Vector3d norm = CELL_current_map->get_ballpoint_normal(feature_id);
+                // 跳过无效法线
                 if(norm.sum() == 0)
                     continue;
                 
                 // double negative_OA_dot_norm = 1 / norm.norm();
+                // 计算点到平面的距离常数项
                 double negative_OA_dot_norm = - CELL_current_map->get_ballpoint_feature(feature_id) *
                                                 (index_tree->getInputCloud()->points[feature_id].x * norm.x() + 
                                                  index_tree->getInputCloud()->points[feature_id].y * norm.y() + 
                                                  index_tree->getInputCloud()->points[feature_id].z * norm.z());
 
+                // 将变换后的点转换为Eigen向量
                 Eigen::Vector3d point_eigen(scan_opti->points[i].x, scan_opti->points[i].y, scan_opti->points[i].z);
 
+                // 计算点到平面的距离，如果超过阈值则跳过
                 if (abs(norm.dot(point_eigen) + negative_OA_dot_norm) >  inlier_thres / (iter + 1))
                     continue;
+
+                // 设置当前地图中该特征点的注册标志
                 CELL_current_map->set_regist_flag(feature_id);
+
+                // 将基础点云中的点转换为Eigen向量
                 Eigen::Vector3d curr_point(scan_base->points[i].x, scan_base->points[i].y, scan_base->points[i].z);
                 // Eigen::Quaterniond q_w_curr(parameters[3], parameters[0], parameters[1], parameters[2]);
                 // Eigen::Vector3d t_w_curr(parameters[4], parameters[5], parameters[6]);
@@ -351,27 +428,37 @@ Eigen::Isometry3d tfbetweenCELL(std::shared_ptr<CELL> CELL_last_map, std::shared
                 // Eigen::Vector3d t_inverse = q_inverse * (-t_w_curr);
                 // Eigen::Vector3d point_w = q_inverse * curr_point + t_inverse;
                 
+                // 计算权重：法线与变换后法线的点积的绝对值
                 double weight = abs(norm.dot(q_back * CELL_last_map->get_ballpoint_normal(CELL_last_map->get_point_index(i))));
                 // std::cout<<"back i:"<<i<<" index:"<< CELL_last_map->get_point_index(i)<<" weight: "<<weight
                 //         <<" normal:"<<CELL_last_map->get_ballpoint_normal(CELL_last_map->get_point_index(i))[0]<<std::endl;
 
                 // if(weight < 0.95 )
                 //     continue;
+
+                // 添加到全局向量
                 add_to_vectors(curr_point, norm, negative_OA_dot_norm, weight);
 
             }
         }
 
+        // 累加有效匹配点数量
         valid_num += curr_point_list.size();
+
+        // 为每个反向匹配点创建代价函数并添加到优化问题中
         for (int i = 0; i < (int)curr_point_list.size(); i++){
+            // SurfbackCostFunction是反向匹配的代价函数
             ceres::CostFunction *cost_function = new SurfbackCostFunction(curr_point_list[i], norm_list[i], negative_OA_dot_norm_list[i], weight_list[i]);    
             problem.AddResidualBlock(cost_function, loss_function, parameters);
         }
+
+        // 如果反向匹配点太少，警告并返回单位变换
         if(curr_point_list.size()<200){
             ROS_WARN("not enough correct points %d", (int)curr_point_list.size());
             return Eigen::Isometry3d::Identity();
         }
 
+        // 清空全局向量，准备下一轮迭代
         curr_point_list.clear();
         norm_list.clear();
         negative_OA_dot_norm_list.clear();
@@ -382,22 +469,32 @@ Eigen::Isometry3d tfbetweenCELL(std::shared_ptr<CELL> CELL_last_map, std::shared
         ROS_WARN("valid_num %d / %d", valid_num, (int)CELL_current_map->get_cloud()->points.size() + (int)CELL_last_map->get_cloud()->points.size());
         TicToc t_solve;
 
-        
+        // 配置Ceres优化选项
         ceres::Solver::Options options;
+        // 使用稠密QR分解作为线性求解器
         options.linear_solver_type = ceres::DENSE_QR;
+        // 最大迭代次数为4
         options.max_num_iterations = 4;
+        // 不输出优化进度
         options.minimizer_progress_to_stdout = false;
+        // 不检查梯度
         options.check_gradients = false;
+        // 梯度检查的相对精度
         options.gradient_check_relative_precision = 1e-4;
+        // 使用系统可用的最大线程数
         options.num_threads = std::thread::hardware_concurrency();
+        // 创建求解结果摘要对象
         ceres::Solver::Summary summary;
 
+        // 执行Ceres优化求解
         ceres::Solve(options, &problem, &summary);
         std::cout<<"t_solve: "<<t_solve.toc()<<"ms"<<std::endl;
 
     }
     std::cout<<"before: "<<t_forward.x()<<" "<<t_forward.y()<<" "<<t_forward.z()<<std::endl;
     std::cout<<"after: "<<t_predict.x()<<" "<<t_predict.y()<<" "<<t_predict.z()<<std::endl;
+
+    // 将优化后的四元数和平移向量转换为Isometry3d变换矩阵并返回
     return qt2Isometry3d(q_predict, t_predict);
 }
 
@@ -870,93 +967,179 @@ void build_pose_tree(){
 void LocalmapHandler(const sensor_msgs::PointCloud2ConstPtr &msg)
 {   
     double timestamp = msg->header.stamp.toSec();
+
+    // 初始化姿态索引为0，用于在pose_time_list中查找匹配的位姿
     int pose_i = 0;
+
+    // 等待直到有足够的位姿数据可用且时间戳匹配
+    // 如果位姿列表为空或当前时间戳超过最后一个位姿的时间，则等待500毫秒
     while(pose_time_list.empty() || timestamp > pose_time_list[pose_time_list.size()-1]){
         std::chrono::milliseconds dura(500);
         std::this_thread::sleep_for(dura); 
     }
 
+    // 在位姿列表中查找与当前时间戳匹配的位姿索引
+    // 循环增加索引直到找到匹配或达到列表末尾
     while(pose_i < (int)pose_time_list.size() && timestamp != pose_time_list[pose_i] )
         pose_i++;
     mutex_lock.lock();
 
+    // 检查是否找到了匹配的位姿时间戳，若不匹配则发出警告
     if(timestamp != pose_time_list[pose_i])
         ROS_WARN("localmap time not match with pose time");
 
+    // 丢弃所有早于当前时间戳的点云数据，保持缓冲区同步
     while(!LiDARscanBuf.empty() && LiDARscanBuf.front()->header.stamp.toSec() < timestamp)
         LiDARscanBuf.pop();
+
+    // 创建原始点云指针对象
     pcl::PointCloud<PointType>::Ptr scan_raw(new pcl::PointCloud<PointType>());
+    // 将ROS点云消息转换为PCL点云格式
     pcl::fromROSMsg(*LiDARscanBuf.front(), *scan_raw);
-    LiDARscanBuf.pop();
+    LiDARscanBuf.pop(); // 移除已处理的点云数据
     mutex_lock.unlock();
     TicToc t_tfbetween;
+
+    // 创建处理后的点云指针对象
     pcl::PointCloud<PointType>::Ptr scan(new pcl::PointCloud<PointType>());
+    // 遍历原始点云中的每个点进行处理
     for(int i = 0; i < (int)scan_raw->points.size(); i++){
+        // 调整Z坐标，减去球高度参数
         scan_raw->points[i].z -= ball_height; //handle z
+
+        // 筛选有效点：点坐标必须是有限值且到原点距离必须大于最小阈值
+        // pcl::isFinite检查点坐标是否有效
+        // 计算点到原点距离平方，与min_dis^2比较
         if(pcl::isFinite(scan_raw->points[i]) && (scan_raw->points[i].x*scan_raw->points[i].x + scan_raw->points[i].y*scan_raw->points[i].y + scan_raw->points[i].z*scan_raw->points[i].z > min_dis*min_dis)){
+            // 应用KITTI特定的点云校正
             PointType pi = CorrectKITTIScan_kiss(scan_raw->points[i]);
+            // 再次调整Z坐标
             pi.z = pi.z - ball_height;  //handle z
+            // 将校正后的点添加到处理后的点云中
             scan->points.push_back(pi);
+            // 更新原始点云中的点
             scan_raw->points[i] = pi;
         }
     }
 
+    // 创建局部地图点云指针，用于存储msg中的局部地图数据
     pcl::PointCloud<pcl::PointXYZI>::Ptr localmap(new pcl::PointCloud<pcl::PointXYZI>());
     pcl::fromROSMsg(*msg, *localmap);
+    // 将局部地图添加到列表中，用于后续的回环检测
     local_map_list.push_back(localmap); // for loop closure
 
+    // 处理第一个局部地图：初始化
     if(base_id_list.size() == 0){
+        // 创建第一个CELL局部地图
         CELL_last_local_map = std::make_shared<CELL>(scan, index_tree, pose_list[pose_i]);
+        // 计算特征点，downsample_rate是降采样率，false禁用某功能
         CELL_last_local_map->calculate_feature_for(downsample_rate, false);
+        // 从ROS特征消息中加载特征到CELL对象
         CELL_last_local_map->from_ros_feature(localmap);
+        // 将基准ID 0添加到列表
         base_id_list.push_back(0);
+        // 设置CELL对象的基准ID
         CELL_last_local_map->base_id = 0;
     }
     else{
+        // 处理后续的局部地图：添加位姿索引到基准ID列表
         base_id_list.push_back(pose_i);
+        // 创建当前CELL局部地图
         CELL_current_local_map = std::make_shared<CELL>(scan, index_tree, pose_list[pose_i]);
+        // 计算特征点
         CELL_current_local_map->calculate_feature_for(downsample_rate, false);
+        // 从ROS特征消息中加载特征
         CELL_current_local_map->from_ros_feature(localmap);
+        // 设置当前CELL对象的基准ID
         CELL_current_local_map->base_id = pose_i;
         
+        // 计算前后两个CELL局部地图之间的变换矩阵（双向）
         Eigen::Isometry3d optiTF = tfbetweenCELL(CELL_last_local_map, CELL_current_local_map); // bifirection
 
+        // 将Eigen变换矩阵转换为GTSAM位姿对象
         gtsam::Pose3 poseBetween = eigen2gtsamPose(optiTF);
+        // 设置权重为3，用于后续噪声模型
         double weight = 3;
+        // 创建噪声模型，对位置和方向设置不同精度的约束
+        // 1e-6 *weight：较小的值表示更高的精度要求，用于位置约束
+        // 1e-4 *weight：较大的值表示较低的精度要求，用于方向约束
         gtsam::noiseModel::Diagonal::shared_ptr noiseBetween = gtsam::noiseModel::Diagonal::Variances((gtsam::Vector(6) << 1e-6 *weight, 1e-6 *weight, 1e-6 *weight, 1e-4 *weight, 1e-4 *weight, 1e-4 *weight).finished());
 
+        // 加锁保护GTSAM图结构
         mutex_gtsam.lock();
+
+        // 向GTSAM因子图中添加相邻两个基准帧之间的约束
+        // base_id_list[base_id_list.size()-2]：前一个基准帧ID
+        // base_id_list[base_id_list.size()-1]：当前基准帧ID
+        // poseBetween：相对位姿变换
+        // noiseBetween：噪声模型
         gtSAMgraph.add(gtsam::BetweenFactor<gtsam::Pose3>(base_id_list[base_id_list.size()-2], base_id_list[base_id_list.size()-1], poseBetween, noiseBetween));
         std::cout<<"update isam"<<std::endl;
+
+        // 使用新的因子和初始估计更新ISAM2优化器
         isam->update(gtSAMgraph, initialEstimate);
         isam->update();
+
+        // 清空因子图，为下一次更新做准备
         gtSAMgraph.resize(0);
         initialEstimate.clear();
+
+        // 将优化后的位姿更新到文件
         update_pose_to_file(output_mode);
+        // 重建位姿树，用于快速查询
         build_pose_tree();
         mutex_gtsam.unlock();
 
         std::cout<<"add base-base factor between:"<<base_id_list[base_id_list.size()-2] <<" and "<<base_id_list[base_id_list.size()-1]<<std::endl;
         ROS_WARN("t_tfbetween: %lf", t_tfbetween.toc());
 
-        ///// loop closure
-        if(FLAG_LOOP){
+        ///// 回环检测部分 /////
+        if(FLAG_LOOP){ // 如果启用了回环检测功能
             TicToc t_loop_detection;
             // CELL_current_local_map->base_pose = opti_pose_list[opti_pose_list.size()-1];
+
+            // 执行回环检测，获取可能的回环候选ID列表
             std::vector<int> loop_id_candidates = loop_detection(CELL_current_local_map);
+
+            // 如果找到回环候选
             if(loop_id_candidates.size() > 0){
+                // 只处理第一个回环候选（限制为1个，原代码可能处理多个）
                 for(size_t k = 0; k < 1; k++){ //loop_id_candidates.size()
+                    // 处理回环闭合，计算变换矩阵和可信度
+                    // scan：当前帧点云
+                    // opti_pose_list[pose_i]：当前优化后的位姿
+                    // local_map_list[loop_id_candidates[k]]：候选回环的局部地图
+                    // opti_pose_list[base_id_list[loop_id_candidates[k]]]：候选回环的优化位姿
                     std::pair<Eigen::Isometry3d, double> loop_out = loop_closure_process(scan, opti_pose_list[pose_i],
                             local_map_list[loop_id_candidates[k]], opti_pose_list[base_id_list[loop_id_candidates[k]]]);
-                    Eigen::Isometry3d loopTF = loop_out.first;// calculate tf between loop
+                    
+                    // 提取回环变换矩阵
+                    Eigen::Isometry3d loopTF = loop_out.first; // 计算回环之间的变换
+
+                    // 计算有效点数量，乘以降采样率得到原始数量
                     double valid_num = loop_out.second * downsample_rate;
+
+                    // 输出权重（可信度）信息
                     std::cout<<"weight: "<<valid_num<<std::endl;
+                    // 如果有效点数量过少，跳过此回环
                     if(valid_num < 0.4)
                         continue;
+
+                    // 将变换矩阵转换为GTSAM位姿格式
                     gtsam::Pose3 poseLoop = eigen2gtsamPose(loopTF);
+
+                    // 根据有效点数量计算权重，点越多权重越小（越可信）
                     double weight = 1 / valid_num; // 1
+
+                    // 创建回环约束的噪声模型
                     gtsam::noiseModel::Diagonal::shared_ptr noiseBetween = gtsam::noiseModel::Diagonal::Variances((gtsam::Vector(6) << 1e-6 *weight, 1e-6 *weight, 1e-6 *weight, 1e-4 *weight, 1e-4 *weight, 1e-4 *weight).finished());
                     mutex_gtsam.lock();
+
+                    // 向GTSAM图中添加回环约束
+                    // base_id_list[loop_id_candidates[0]]：回环目标帧ID
+                    // base_id_list[base_id_list.size()-1]：当前帧ID
+                    // poseLoop：回环相对位姿
+                    // noiseBetween：噪声模型
                     gtSAMgraph.add(gtsam::BetweenFactor<gtsam::Pose3>(base_id_list[loop_id_candidates[0]], base_id_list[base_id_list.size()-1], poseLoop, noiseBetween));
                     mutex_gtsam.unlock();
                     pulish_loop_line(pose_list[base_id_list[loop_id_candidates[k]]],
@@ -969,6 +1152,13 @@ void LocalmapHandler(const sensor_msgs::PointCloud2ConstPtr &msg)
                     //                 timestamp, "b");
                 }
                 mutex_gtsam.lock();
+
+                // 发布回环线段可视化，用于RViz显示
+                // pose_list[base_id_list[loop_id_candidates[k]]]：回环候选帧的位姿
+                // pose_list[base_id_list[base_id_list.size()-1]]：当前帧位姿
+                // publoop_line：ROS发布器
+                // timestamp：时间戳
+                // "o"：标记类型
                 std::cout<<"update isam"<<std::endl;
                 isam->update(gtSAMgraph, initialEstimate);
                 isam->update();
